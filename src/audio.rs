@@ -57,7 +57,7 @@ pub fn decode_file_to_mono_16k(path: impl AsRef<Path>) -> Result<AudioBuffer> {
         }
 
         let codec_context = CodecContext::open(decoder, (*stream).codecpar)?;
-        let resampler = Resampler::new(codec_context.0)?;
+        let mut resampler = Resampler::new();
         let packet = Packet::new()?;
         let mut samples = Vec::new();
 
@@ -68,14 +68,14 @@ pub fn decode_file_to_mono_16k(path: impl AsRef<Path>) -> Result<AudioBuffer> {
             }
             if (*packet.0).stream_index == stream_index {
                 send_packet(codec_context.0, packet.0)?;
-                receive_frames(codec_context.0, resampler.0, &mut samples)?;
+                receive_frames(codec_context.0, &mut resampler, &mut samples)?;
             }
             ffi::av_packet_unref(packet.0);
         }
 
         send_packet(codec_context.0, ptr::null())?;
-        receive_frames(codec_context.0, resampler.0, &mut samples)?;
-        flush_resampler(resampler.0, &mut samples)?;
+        receive_frames(codec_context.0, &mut resampler, &mut samples)?;
+        resampler.flush(&mut samples)?;
 
         Ok(AudioBuffer {
             samples,
@@ -111,7 +111,7 @@ unsafe fn send_packet(
 
 unsafe fn receive_frames(
     codec_context: *mut ffi::AVCodecContext,
-    resampler: *mut ffi::SwrContext,
+    resampler: &mut Resampler,
     samples: &mut Vec<f32>,
 ) -> Result<()> {
     let frame = unsafe { Frame::new()? };
@@ -130,12 +130,12 @@ unsafe fn receive_frames(
 }
 
 unsafe fn convert_frame(
-    resampler: *mut ffi::SwrContext,
+    resampler: &mut Resampler,
     input: *mut ffi::AVFrame,
     samples: &mut Vec<f32>,
 ) -> Result<()> {
-    unsafe { ensure_frame_channel_layout(input) };
-    let delay = unsafe { ffi::swr_get_delay(resampler, WHISPER_SAMPLE_RATE as i64) }.max(0);
+    unsafe { resampler.ensure_configured_for_frame(input, samples)? };
+    let delay = resampler.delay();
     let out_samples = output_sample_capacity(
         unsafe { (*input).nb_samples }.max(0) as usize,
         unsafe { (*input).sample_rate }.max(1) as u32,
@@ -145,7 +145,7 @@ unsafe fn convert_frame(
     let output = unsafe { Frame::new_audio_f32_mono(out_samples)? };
     let written = unsafe {
         convert_resampled_samples(
-            resampler,
+            resampler.as_mut_ptr(),
             output.0,
             out_samples,
             input_frame_data(input),
@@ -201,27 +201,6 @@ unsafe fn input_frame_data(frame: *mut ffi::AVFrame) -> *const *const u8 {
     }
 }
 
-unsafe fn flush_resampler(resampler: *mut ffi::SwrContext, samples: &mut Vec<f32>) -> Result<()> {
-    loop {
-        let delay = unsafe { ffi::swr_get_delay(resampler, WHISPER_SAMPLE_RATE as i64) };
-        if delay <= 0 {
-            break;
-        }
-        let output = unsafe { Frame::new_audio_f32_mono(delay as usize)? };
-        let written = unsafe {
-            convert_resampled_samples(resampler, output.0, delay as usize, ptr::null(), 0)?
-        };
-        unsafe {
-            (*output.0).nb_samples = written;
-        }
-        if written <= 0 {
-            break;
-        }
-        unsafe { append_output_samples(output.0, samples) };
-    }
-    Ok(())
-}
-
 unsafe fn append_output_samples(frame: *mut ffi::AVFrame, samples: &mut Vec<f32>) {
     let count = unsafe { (*frame).nb_samples }.max(0) as usize;
     if count == 0 {
@@ -240,6 +219,50 @@ fn output_sample_capacity(input_samples: usize, src_rate: u32, dst_rate: u32, de
         .saturating_add(usize::try_from(delay.max(0)).unwrap_or_default())
         .saturating_add(256)
         .max(1)
+}
+
+fn sample_format_from_i32(value: i32) -> Result<ffi::AVSampleFormat> {
+    match value {
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_U8 as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_U8)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_S16 as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_S16)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_S32 as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_S32)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_FLT as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_FLT)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_DBL as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_DBL)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_U8P as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_U8P)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_S16P as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_S16P)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_S32P as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_S32P)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_DBLP as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_DBLP)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_S64 as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_S64)
+        }
+        value if value == ffi::AVSampleFormat::AV_SAMPLE_FMT_S64P as i32 => {
+            Ok(ffi::AVSampleFormat::AV_SAMPLE_FMT_S64P)
+        }
+        _ => Err(SingOnnxError::Ffmpeg(format!(
+            "decoded audio frame has unsupported sample format {value}"
+        ))),
+    }
 }
 
 struct FormatContext(*mut ffi::AVFormatContext);
@@ -348,45 +371,163 @@ impl Drop for Frame {
     }
 }
 
-struct Resampler(*mut ffi::SwrContext);
+struct AudioFormat {
+    sample_rate: i32,
+    sample_format: ffi::AVSampleFormat,
+    channel_layout: ChannelLayout,
+}
+
+impl AudioFormat {
+    unsafe fn from_frame(frame: *mut ffi::AVFrame) -> Result<Self> {
+        unsafe { ensure_frame_channel_layout(frame) };
+        let sample_rate = unsafe { (*frame).sample_rate };
+        if sample_rate <= 0 {
+            return Err(SingOnnxError::Ffmpeg(
+                "decoded audio frame has an invalid sample rate".to_owned(),
+            ));
+        }
+        Ok(Self {
+            sample_rate,
+            sample_format: sample_format_from_i32(unsafe { (*frame).format })?,
+            channel_layout: unsafe { ChannelLayout::copy_from(&(*frame).ch_layout)? },
+        })
+    }
+
+    unsafe fn matches_frame(&self, frame: *mut ffi::AVFrame) -> bool {
+        unsafe { ensure_frame_channel_layout(frame) };
+        unsafe {
+            (*frame).sample_rate == self.sample_rate
+                && (*frame).format == self.sample_format as i32
+                && ffi::av_channel_layout_compare(self.channel_layout.as_ptr(), &(*frame).ch_layout)
+                    == 0
+        }
+    }
+}
+
+struct ChannelLayout(ffi::AVChannelLayout);
+
+impl ChannelLayout {
+    unsafe fn default_for_channels(channels: i32) -> Self {
+        let mut layout = unsafe { std::mem::zeroed::<ffi::AVChannelLayout>() };
+        unsafe {
+            ffi::av_channel_layout_default(&mut layout, channels.max(1));
+        }
+        Self(layout)
+    }
+
+    unsafe fn copy_from(layout: *const ffi::AVChannelLayout) -> Result<Self> {
+        let mut copy = unsafe { std::mem::zeroed::<ffi::AVChannelLayout>() };
+        check(unsafe { ffi::av_channel_layout_copy(&mut copy, layout) })?;
+        Ok(Self(copy))
+    }
+
+    fn as_ptr(&self) -> *const ffi::AVChannelLayout {
+        &self.0
+    }
+}
+
+impl Drop for ChannelLayout {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::av_channel_layout_uninit(&mut self.0);
+        }
+    }
+}
+
+struct Resampler {
+    swr: *mut ffi::SwrContext,
+    input: Option<AudioFormat>,
+}
 
 impl Resampler {
-    unsafe fn new(codec_context: *mut ffi::AVCodecContext) -> Result<Self> {
-        let mut src_layout = unsafe { (*codec_context).ch_layout };
-        if unsafe { ffi::av_channel_layout_check(&src_layout) } <= 0 {
-            let channels = unsafe { (*codec_context).ch_layout.nb_channels }.max(1);
-            unsafe {
-                ffi::av_channel_layout_default(&mut src_layout, channels);
-            }
+    fn new() -> Self {
+        Self {
+            swr: ptr::null_mut(),
+            input: None,
         }
-        let mut dst_layout = unsafe { std::mem::zeroed::<ffi::AVChannelLayout>() };
-        unsafe {
-            ffi::av_channel_layout_default(&mut dst_layout, 1);
+    }
+
+    unsafe fn ensure_configured_for_frame(
+        &mut self,
+        frame: *mut ffi::AVFrame,
+        samples: &mut Vec<f32>,
+    ) -> Result<()> {
+        unsafe { ensure_frame_channel_layout(frame) };
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|input| unsafe { input.matches_frame(frame) })
+        {
+            return Ok(());
         }
 
-        let mut swr = ptr::null_mut();
-        check(unsafe {
+        self.flush(samples)?;
+        let input = unsafe { AudioFormat::from_frame(frame)? };
+        unsafe { self.configure(&input)? };
+        self.input = Some(input);
+        Ok(())
+    }
+
+    unsafe fn configure(&mut self, input: &AudioFormat) -> Result<()> {
+        let dst_layout = unsafe { ChannelLayout::default_for_channels(1) };
+        let ret = unsafe {
             ffi::swr_alloc_set_opts2(
-                &mut swr,
-                &dst_layout,
+                &mut self.swr,
+                dst_layout.as_ptr(),
                 ffi::AVSampleFormat::AV_SAMPLE_FMT_FLT,
                 WHISPER_SAMPLE_RATE as i32,
-                &src_layout,
-                (*codec_context).sample_fmt,
-                (*codec_context).sample_rate,
+                input.channel_layout.as_ptr(),
+                input.sample_format,
+                input.sample_rate,
                 0,
                 ptr::null_mut(),
             )
-        })?;
-        check(unsafe { ffi::swr_init(swr) })?;
-        Ok(Self(swr))
+        };
+        check(ret)?;
+        check(unsafe { ffi::swr_init(self.swr) })?;
+        Ok(())
+    }
+
+    fn delay(&self) -> i64 {
+        if self.swr.is_null() {
+            return 0;
+        }
+        unsafe { ffi::swr_get_delay(self.swr, WHISPER_SAMPLE_RATE as i64) }.max(0)
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut ffi::SwrContext {
+        self.swr
+    }
+
+    fn flush(&mut self, samples: &mut Vec<f32>) -> Result<()> {
+        if self.swr.is_null() {
+            return Ok(());
+        }
+        loop {
+            let delay = self.delay();
+            if delay <= 0 {
+                break;
+            }
+            let output = unsafe { Frame::new_audio_f32_mono(delay as usize)? };
+            let written = unsafe {
+                convert_resampled_samples(self.swr, output.0, delay as usize, ptr::null(), 0)?
+            };
+            unsafe {
+                (*output.0).nb_samples = written;
+            }
+            if written <= 0 {
+                break;
+            }
+            unsafe { append_output_samples(output.0, samples) };
+        }
+        Ok(())
     }
 }
 
 impl Drop for Resampler {
     fn drop(&mut self) {
         unsafe {
-            ffi::swr_free(&mut self.0);
+            ffi::swr_free(&mut self.swr);
         }
     }
 }
@@ -418,6 +559,15 @@ mod tests {
     fn output_capacity_handles_downsample_and_upsample() {
         assert!(output_sample_capacity(4800, 48_000, 16_000, 0) >= 1600);
         assert!(output_sample_capacity(800, 8_000, 16_000, 0) >= 1600);
+    }
+
+    #[test]
+    fn sample_format_parser_rejects_invalid_values() {
+        assert_eq!(
+            sample_format_from_i32(ffi::AVSampleFormat::AV_SAMPLE_FMT_FLT as i32).unwrap(),
+            ffi::AVSampleFormat::AV_SAMPLE_FMT_FLT
+        );
+        assert!(sample_format_from_i32(ffi::AVSampleFormat::AV_SAMPLE_FMT_NONE as i32).is_err());
     }
 
     #[test]
