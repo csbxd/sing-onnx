@@ -134,6 +134,7 @@ unsafe fn convert_frame(
     input: *mut ffi::AVFrame,
     samples: &mut Vec<f32>,
 ) -> Result<()> {
+    unsafe { ensure_frame_channel_layout(input) };
     let delay = unsafe { ffi::swr_get_delay(resampler, WHISPER_SAMPLE_RATE as i64) }.max(0);
     let out_samples = output_sample_capacity(
         unsafe { (*input).nb_samples }.max(0) as usize,
@@ -142,9 +143,62 @@ unsafe fn convert_frame(
         delay,
     );
     let output = unsafe { Frame::new_audio_f32_mono(out_samples)? };
-    check(unsafe { ffi::swr_convert_frame(resampler, output.0, input) })?;
+    let written = unsafe {
+        convert_resampled_samples(
+            resampler,
+            output.0,
+            out_samples,
+            input_frame_data(input),
+            (*input).nb_samples.max(0),
+        )?
+    };
+    unsafe {
+        (*output.0).nb_samples = written;
+    }
     unsafe { append_output_samples(output.0, samples) };
     Ok(())
+}
+
+unsafe fn convert_resampled_samples(
+    resampler: *mut ffi::SwrContext,
+    output: *mut ffi::AVFrame,
+    output_capacity: usize,
+    input_data: *const *const u8,
+    input_samples: i32,
+) -> Result<i32> {
+    let mut output_data = [unsafe { (*output).data[0] }];
+    let written = unsafe {
+        ffi::swr_convert(
+            resampler,
+            output_data.as_mut_ptr(),
+            output_capacity as i32,
+            input_data,
+            input_samples,
+        )
+    };
+    if written < 0 {
+        return Err(ffmpeg_error(written));
+    }
+    Ok(written)
+}
+
+unsafe fn ensure_frame_channel_layout(frame: *mut ffi::AVFrame) {
+    if unsafe { ffi::av_channel_layout_check(&(*frame).ch_layout) } > 0 {
+        return;
+    }
+    let channels = unsafe { (*frame).ch_layout.nb_channels }.max(1);
+    unsafe {
+        ffi::av_channel_layout_default(&mut (*frame).ch_layout, channels);
+    }
+}
+
+unsafe fn input_frame_data(frame: *mut ffi::AVFrame) -> *const *const u8 {
+    let extended_data = unsafe { (*frame).extended_data };
+    if extended_data.is_null() {
+        unsafe { (*frame).data.as_ptr() as *const *const u8 }
+    } else {
+        extended_data as *const *const u8
+    }
 }
 
 unsafe fn flush_resampler(resampler: *mut ffi::SwrContext, samples: &mut Vec<f32>) -> Result<()> {
@@ -154,8 +208,12 @@ unsafe fn flush_resampler(resampler: *mut ffi::SwrContext, samples: &mut Vec<f32
             break;
         }
         let output = unsafe { Frame::new_audio_f32_mono(delay as usize)? };
-        check(unsafe { ffi::swr_convert_frame(resampler, output.0, ptr::null()) })?;
-        let written = unsafe { (*output.0).nb_samples };
+        let written = unsafe {
+            convert_resampled_samples(resampler, output.0, delay as usize, ptr::null(), 0)?
+        };
+        unsafe {
+            (*output.0).nb_samples = written;
+        }
         if written <= 0 {
             break;
         }
